@@ -16,8 +16,13 @@ auto:
   language: en              # English streams only (best for a Canadian/US audience)
 
 fetch:
-  lookback_hours: 12        # only clips made in the last X hours (fresh = algorithm boost)
-  min_views: 1000            # floor; otherwise always post the most-viewed clips available
+  lookback_hours: 96        # look back 4 days: clips need 1-4 days to show they're viral
+  min_views: 500            # absolute floor
+  proven_views: 5000        # 90%: PROVEN clips (18h+ old, 5k+ views), most views first
+  proven_min_age_hours: 18
+  fresh_share: 0.10         # 10%: FRESH fast-risers (<12h old, ranked by views per hour)
+  fresh_max_age_hours: 12
+  fresh_min_views: 500
   rank_by: views              # most views first (10k+ always preferred when they exist)
   premium_views: 10000
   viral_any_views: 50000     # any English streamer is allowed if the clip has 50k+ views       # clips with 10k+ Twitch views always win

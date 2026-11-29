@@ -122,10 +122,11 @@ def db(cfg) -> sqlite3.Connection:
     )
     con.execute("""CREATE TABLE IF NOT EXISTS snaps(
         clip_id TEXT, ts TEXT, views INT, created_at TEXT, streamer TEXT, PRIMARY KEY(clip_id, ts))""")
-    try:
-        con.execute("ALTER TABLE clips ADD COLUMN platforms TEXT")
-    except sqlite3.OperationalError:
-        pass
+    for col in ("platforms", "kind", "moment"):
+        try:
+            con.execute(f"ALTER TABLE clips ADD COLUMN {col} TEXT")
+        except sqlite3.OperationalError:
+            pass
     return con
 
 
@@ -842,15 +843,35 @@ def cmd_run_once(cfg, con):
             c["_login"] = c["broadcaster_name"].lower()
             candidates.append(c)
 
-    # tiered quality bar: if any clip clears the premium bar, only use those
-    premium = f.get("premium_views", 0)
-    if premium and any(c["view_count"] >= premium for c in candidates):
-        candidates = [c for c in candidates if c["view_count"] >= premium
-                      or c["broadcaster_name"].lower() in CAMPAIGNS]
-        log(f"premium mode: {len(candidates)} clips with {premium:,}+ views")
-    # dedupe overlapping clips of the same moment (same VOD, offsets within 45s)
-    candidates.sort(key=lambda c: -c["_score"])
+    # 90/10 strategy: ~90% PROVEN clips (already viral after 1-4 days), ~10% FRESH fast-risers
+    now_ = dt.datetime.now(UTC)
+    def age_h(c):
+        return (now_ - dt.datetime.fromisoformat(c["created_at"].replace("Z", "+00:00"))).total_seconds() / 3600
+    proven_min = f.get("proven_views", 5000)
+    proven, fresh = [], []
+    for c in candidates:
+        a_ = age_h(c)
+        camp = c["broadcaster_name"].lower() in CAMPAIGNS
+        if a_ >= f.get("proven_min_age_hours", 18) and (c["view_count"] >= proven_min or camp):
+            c["_kind"] = "proven"
+            proven.append(c)
+        elif a_ < f.get("fresh_max_age_hours", 12) and c["view_count"] >= f.get("fresh_min_views", 500):
+            c["_kind"] = "fresh"
+            c["_score"] = c["view_count"] / max(a_, 0.5) * (cfg.get("campaign_boost", 4) if camp else 1)  # views per hour
+            fresh.append(c)
+    proven.sort(key=lambda c: -c["_score"])
+    fresh.sort(key=lambda c: -c["_score"])
+    recent = con.execute("SELECT kind FROM clips WHERE scheduled_at IS NOT NULL ORDER BY scheduled_at DESC LIMIT 20").fetchall()
+    fresh_share = sum(1 for r in recent if r["kind"] == "fresh") / max(1, len(recent))
+    want_fresh = fresh_share < f.get("fresh_share", 0.10) or not proven
+    candidates = (fresh[:1] + proven + fresh[1:]) if want_fresh else (proven + fresh)
+    log(f"90/10: {len(proven)} proven clips ({proven_min:,}+ views, 18h+ old), {len(fresh)} fresh risers; "
+        f"fresh share lately {fresh_share:.0%} → {'adding a fresh one' if want_fresh and fresh else 'proven first'}")
+    # dedupe overlapping clips of the same moment (same VOD, offsets within 45s) — also vs. clips posted before
     picked, seen_moments = [], []
+    for (m_,) in con.execute("SELECT moment FROM clips WHERE moment IS NOT NULL AND status IN ('scheduled','approved','new')"):
+        vid, off = m_.split(":")
+        seen_moments.append((vid, int(off)))
     for c in candidates:
         key = (c.get("video_id") or c["broadcaster_id"], c.get("vod_offset") or 0)
         if any(k[0] == key[0] and key[1] and abs(k[1] - key[1]) < 45 for k in seen_moments):
@@ -859,6 +880,7 @@ def cmd_run_once(cfg, con):
                        (c["id"],)).fetchone():
             continue
         seen_moments.append(key)
+        c["_moment"] = f"{key[0]}:{key[1]}" if key[1] else None
         picked.append(c)
 
     per = {}
@@ -888,8 +910,9 @@ def cmd_run_once(cfg, con):
     picked = picked[: f.get("max_new_per_run", 6)]
     log(f"{len(candidates)} candidate clips, {len(picked)} new to render")
     for c in picked:
-        con.execute("INSERT OR REPLACE INTO clips(id,streamer,title,url,views,created_at,status) VALUES(?,?,?,?,?,?,?)",
-                    (c["id"], c["broadcaster_name"], c["title"], c["url"], c["view_count"], c["created_at"], "new"))
+        con.execute("INSERT OR REPLACE INTO clips(id,streamer,title,url,views,created_at,status,kind,moment) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (c["id"], c["broadcaster_name"], c["title"], c["url"], c["view_count"], c["created_at"], "new",
+                     c.get("_kind"), c.get("_moment")))
         con.commit()
         process_clip(cfg, con, c, streamers[c["_login"]])
 
