@@ -117,7 +117,7 @@ jobs:
 
       - name: What's hot
         if: ${{ inputs.hot }}
-        run: python clipper.py hot --hours 6
+        run: python clipper.py hot --hours 6 && python clipper.py research
 
       - name: Caption detection test
         if: ${{ inputs.caption_test_url != '' }}

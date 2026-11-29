@@ -120,6 +120,8 @@ def db(cfg) -> sqlite3.Connection:
             created_at TEXT, status TEXT, video TEXT, meta TEXT,
             scheduled_at TEXT, posted_at TEXT, error TEXT)"""
     )
+    con.execute("""CREATE TABLE IF NOT EXISTS snaps(
+        clip_id TEXT, ts TEXT, views INT, created_at TEXT, streamer TEXT, PRIMARY KEY(clip_id, ts))""")
     try:
         con.execute("ALTER TABLE clips ADD COLUMN platforms TEXT")
     except sqlite3.OperationalError:
@@ -693,6 +695,86 @@ def cmd_hot(cfg, args):
         print(f"HOT | {c['view_count']:>7,} | {c['broadcaster_name']:<16} | {age:4.1f}h ago | {c['title'][:60]}")
 
 
+def snapshot(con, clips, ts=None):
+    """Remember each clip's view count at this moment, so we can learn how clips grow over time."""
+    ts = ts or dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M")
+    con.executemany("INSERT OR IGNORE INTO snaps VALUES(?,?,?,?,?)",
+                    [(c["id"], ts, c["view_count"], c["created_at"], c["broadcaster_name"]) for c in clips])
+    con.commit()
+
+
+def cmd_research(cfg, con):
+    """How fast do GTA 6 Twitch clips gain views? Is the first-hours ranking a good predictor?"""
+    import statistics as st
+    tw = Twitch()
+    gid = tw.game_id(cfg["game_name"])
+    now = dt.datetime.now(UTC)
+    age = lambda c: (now - dt.datetime.fromisoformat(c["created_at"].replace("Z", "+00:00"))).total_seconds() / 3600
+    # 1) all English GTA 6 clips, one day at a time for the last 7 days (top 500 per day)
+    allc = {}
+    for d in range(7):
+        a, b = now - dt.timedelta(days=d + 1), now - dt.timedelta(days=d)
+        for c in tw.clips(a, game_id=gid, ended_at=b.strftime("%Y-%m-%dT%H:%M:%SZ")):
+            if c.get("language", "").startswith("en"):
+                allc[c["id"]] = c
+    clips = list(allc.values())
+    snapshot(con, clips)
+    print(f"RESEARCH | {len(clips)} English GTA 6 clips from the last 7 days")
+    buckets = [(0, 6), (6, 12), (12, 24), (24, 48), (48, 96), (96, 168)]
+    print("RESEARCH | age bucket | clips | 10k+ | 50k+ | median of top 20")
+    for lo, hi in buckets:
+        b = sorted([c["view_count"] for c in clips if lo <= age(c) < hi], reverse=True)
+        top = b[:20]
+        print(f"RESEARCH | {lo:>3}-{hi:<3}h | {len(b):>5} | {sum(v >= 10000 for v in b):>4} | {sum(v >= 50000 for v in b):>4} | "
+              f"{int(st.median(top)) if top else 0:,}")
+    # 2) clips we already posted: views when we found them vs. now
+    rows = con.execute("SELECT id, streamer, views, created_at, scheduled_at FROM clips "
+                       "WHERE scheduled_at IS NOT NULL AND id NOT LIKE 'yt_%'").fetchall()
+    cur = {}
+    ids = [r["id"] for r in rows]
+    for i in range(0, len(ids), 100):
+        for c in tw.get("clips", id=ids[i:i + 100])["data"]:
+            cur[c["id"]] = c["view_count"]
+    print("RESEARCH | OUR POSTS: clip age when posted | views then | views now | growth")
+    growth = []
+    for r in rows:
+        if r["id"] not in cur or not r["views"]:
+            continue
+        ca = dt.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+        sa = dt.datetime.fromisoformat(r["scheduled_at"])
+        a_h = (sa - ca).total_seconds() / 3600
+        g = cur[r["id"]] / r["views"]
+        growth.append((a_h, g))
+        print(f"RESEARCH | {r['streamer']:<14} | {a_h:5.1f}h | {r['views']:>7,} | {cur[r['id']]:>7,} | x{g:.2f}")
+    for lo, hi in buckets:
+        gs = [g for a_h, g in growth if lo <= a_h < hi]
+        if gs:
+            print(f"RESEARCH | posted at {lo}-{hi}h old: {len(gs)} clips, median growth after that x{st.median(gs):.2f}")
+    # 3) growth curves from earlier snapshots (gets better every day the system runs)
+    rows = con.execute("SELECT clip_id, ts, views, created_at FROM snaps ORDER BY clip_id, ts").fetchall()
+    by = {}
+    for r in rows:
+        by.setdefault(r["clip_id"], []).append(r)
+    early_late = []
+    for cid, rs in by.items():
+        if len(rs) < 2:
+            continue
+        c0 = dt.datetime.fromisoformat(rs[0]["created_at"].replace("Z", "+00:00"))
+        pts = [((dt.datetime.fromisoformat(x["ts"]).replace(tzinfo=UTC) - c0).total_seconds() / 3600, x["views"]) for x in rs]
+        e = [v for h, v in pts if 2 <= h <= 8]
+        l = [v for h, v in pts if h >= 24]
+        if e and l:
+            early_late.append((cid, e[0], l[-1]))
+    print(f"RESEARCH | tracked clips with early (2-8h) and later (24h+) counts: {len(early_late)}")
+    if len(early_late) >= 10:
+        share = st.median([e / l for _, e, l in early_late if l])
+        print(f"RESEARCH | median share of 24h+ views already there at 2-8h: {share:.0%}")
+        er = sorted(early_late, key=lambda x: -x[1]); lr = sorted(early_late, key=lambda x: -x[2])
+        k = max(5, len(early_late) // 10)
+        overlap = len({x[0] for x in er[:k]} & {x[0] for x in lr[:k]}) / k
+        print(f"RESEARCH | of the top {k} clips at 2-8h, {overlap:.0%} were still top {k} a day later")
+
+
 def cmd_run_once(cfg, con):
     try:
         pull_inbox(cfg, con)
@@ -717,6 +799,16 @@ def cmd_run_once(cfg, con):
         viral_any = cfg["fetch"].get("viral_any_views", 50000)
         if allow:
             pool = [c for c in pool if c["broadcaster_name"].lower() in allow or c["view_count"] >= viral_any]
+        try:
+            snapshot(con, sorted(pool, key=lambda c: -c["view_count"])[:150])
+            # keep re-checking clips we've seen in the last 3 days, so we learn how views grow
+            cut = (dt.datetime.now(UTC) - dt.timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            old = [r[0] for r in con.execute(
+                "SELECT clip_id FROM snaps WHERE created_at > ? GROUP BY clip_id ORDER BY MAX(views) DESC LIMIT 300", (cut,))]
+            for i in range(0, len(old), 100):
+                snapshot(con, tw.get("clips", id=old[i:i + 100])["data"])
+        except Exception as e:
+            log(f"snapshot skipped: {e}")
         tot = {}
         for c in pool:
             tot[c["broadcaster_name"]] = tot.get(c["broadcaster_name"], 0) + c["view_count"]
@@ -1591,7 +1683,7 @@ def main():
     r.add_argument("--any", action="store_true", help="test: use top clips from any streamer")
     r.add_argument("--autopost", action="store_true", help="approve + schedule clips that pass the safety filter")
     r.add_argument("--preview", action="store_true", help="render clips only, never post")
-    sub.add_parser("sendinbox")
+    sub.add_parser("sendinbox"); sub.add_parser("research")
     sub.add_parser("approve"); sub.add_parser("post"); sub.add_parser("stats"); sub.add_parser("audit")
     x = sub.add_parser("cancel"); x.add_argument("name")
     hh = sub.add_parser("hot"); hh.add_argument("--hours", type=int, default=6)
@@ -1630,6 +1722,8 @@ def main():
         if args.autopost or args.inbox:
             cfg["posting"]["auto_post"] = True
         cmd_ytvod(cfg, con, args)
+    elif args.cmd == "research":
+        cmd_research(cfg, con)
     elif args.cmd == "sendinbox":
         for (cid,) in con.execute("SELECT id FROM clips WHERE status='approved' AND id LIKE 'yt_%'").fetchall():
             send_to_inbox(con, cid)
